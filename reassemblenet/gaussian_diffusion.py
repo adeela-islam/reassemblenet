@@ -6,6 +6,14 @@ from .nn import mean_flat
 from .losses import normal_kl, discretized_gaussian_log_likelihood
 from tqdm.auto import tqdm
 
+def _sample_model_noise(shape, device, model_kwargs=None, dtype=th.float32):
+    if model_kwargs is not None and "room_indices" in model_kwargs:
+        rooms = model_kwargs["room_indices"].to(device=device, dtype=dtype)
+        piece_noise = th.randn(shape[0], shape[1], rooms.shape[-1], device=device, dtype=dtype)
+        return th.matmul(piece_noise, rooms.transpose(1, 2))
+    return th.randn(*shape, device=device, dtype=dtype)
+
+
 def rotation_loss(gt_rot_matrices, pred_rot_matrices):
     """
     Computes the rotation loss Lrt, which ensures predicted rotations are close to ground truth rotations.
@@ -76,11 +84,9 @@ def get_named_beta_schedule(schedule_name, num_diffusion_timesteps):
             beta_start, beta_end, num_diffusion_timesteps, dtype=np.float64
         )
     elif schedule_name == "cosine":
-        # print("COSINE")
         return betas_for_alpha_bar(
             num_diffusion_timesteps,
-            # lambda t: math.cos((t + 0.008) / 1.008 * math.pi / 2) ** 2,
-            lambda t: math.cos((t) / 1.000 * math.pi / 2) ** 2,
+            lambda t: math.cos((t + 0.008) / 1.008 * math.pi / 2) ** 2,
         )
     else:
         raise NotImplementedError(f"unknown beta schedule: {schedule_name}")
@@ -474,7 +480,7 @@ class GaussianDiffusion:
             denoised_fn=denoised_fn,
             model_kwargs=model_kwargs,
         )
-        noise = th.randn_like(x)
+        noise = _sample_model_noise(x.shape, x.device, model_kwargs, x.dtype)
         nonzero_mask = (
             (t != 0).float().view(-1, *([1] * (len(x.shape) - 1)))
         )  # no noise when t == 0
@@ -497,28 +503,8 @@ class GaussianDiffusion:
         device=None,
         progress=False,
     ):
-        """
-        Generate samples from the model.
-
-        :param model: the model module.
-        :param shape: the shape of the samples, (N, C, H, W).
-        :param noise: if specified, the noise from the encoder to sample.
-                      Should be of the same shape as `shape`.
-        :param clip_denoised: if True, clip x_start predictions to [-1, 1].
-        :param denoised_fn: if not None, a function which applies to the
-            x_start prediction before it is used to sample.
-        :param cond_fn: if not None, this is a gradient function that acts
-                        similarly to the model.
-        :param model_kwargs: if not None, a dict of extra keyword arguments to
-            pass to the model. This can be used for conditioning.
-        :param device: if specified, the device to create the samples on.
-                       If not specified, use a model parameter's device.
-        :param progress: if True, show a tqdm progress bar.
-        :return: a non-differentiable batch of samples.
-        """
         myfinal = []
-        final = None
-        for i, sample in tqdm(enumerate(self.p_sample_loop_progressive(
+        for i, sample in enumerate(self.p_sample_loop_progressive(
             model,
             shape,
             noise=noise,
@@ -528,12 +514,10 @@ class GaussianDiffusion:
             model_kwargs=model_kwargs,
             device=device,
             progress=progress,
-        ))):
-            if i>950 or i%50==0:
+        )):
+            if i == self.num_timesteps - 1 or i % 50 == 0:
                 myfinal.append(sample['sample'])
-            final = sample
         return th.stack(myfinal)
-        # return final["sample"]
 
     def p_sample_loop_progressive(
         self,
@@ -547,21 +531,13 @@ class GaussianDiffusion:
         device=None,
         progress=False,
     ):
-        """
-        Generate samples from the model and yield intermediate samples from
-        each timestep of diffusion.
-
-        Arguments are the same as p_sample_loop().
-        Returns a generator over dicts, where each dict is the return value of
-        p_sample().
-        """
         if device is None:
             device = next(model.parameters()).device
         assert isinstance(shape, (tuple, list))
         if noise is not None:
             img = noise
         else:
-            img = th.randn(*shape, device=device)
+            img = _sample_model_noise(shape, device, model_kwargs)
         indices = list(range(self.num_timesteps))[::-1]
 
         if progress:
@@ -623,7 +599,7 @@ class GaussianDiffusion:
             * th.sqrt(1 - alpha_bar / alpha_bar_prev)
         )
         # Equation 12.
-        noise = th.randn_like(x)
+        noise = _sample_model_noise(x.shape, x.device, model_kwargs, x.dtype)
         mean_pred = (
             out["pred_xstart"] * th.sqrt(alpha_bar_prev)
             + th.sqrt(1 - alpha_bar_prev - sigma ** 2) * eps
@@ -685,14 +661,8 @@ class GaussianDiffusion:
         progress=False,
         eta=0.0,
     ):
-        """
-        Generate samples from the model using DDIM.
-
-        Same usage as p_sample_loop().
-        """
         myfinal = []
-        final = None
-        for i, sample in tqdm(enumerate(self.ddim_sample_loop_progressive(
+        for i, sample in enumerate(self.ddim_sample_loop_progressive(
             model,
             shape,
             noise=noise,
@@ -703,12 +673,10 @@ class GaussianDiffusion:
             device=device,
             progress=progress,
             eta=eta,
-        ))):
-            if i>990:
+        )):
+            if i == self.num_timesteps - 1:
                 myfinal.append(sample['sample'])
-            final = sample
         return th.stack(myfinal)
-        # return final["sample"]
 
     def ddim_sample_loop_progressive(
         self,
@@ -723,19 +691,13 @@ class GaussianDiffusion:
         progress=False,
         eta=0.0,
     ):
-        """
-        Use DDIM to sample from the model and yield intermediate samples from
-        each timestep of DDIM.
-
-        Same usage as p_sample_loop_progressive().
-        """
         if device is None:
             device = next(model.parameters()).device
         assert isinstance(shape, (tuple, list))
         if noise is not None:
             img = noise
         else:
-            img = th.randn(*shape, device=device)
+            img = _sample_model_noise(shape, device, model_kwargs)
         indices = list(range(self.num_timesteps))[::-1]
 
         if progress:
@@ -812,7 +774,7 @@ class GaussianDiffusion:
         if model_kwargs is None:
             model_kwargs = {}
         if noise is None:
-            noise = th.randn_like(x_start)
+            noise = _sample_model_noise(x_start.shape, x_start.device, model_kwargs, x_start.dtype)
         x_t = self.q_sample(x_start, t, noise=noise)
 
         terms = {}

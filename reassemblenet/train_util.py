@@ -65,10 +65,9 @@ class TrainLoop:
         use_geometry_global_local_texture = False,
         use_learnable_kp_selection = False,
         eval_interval = 10,
-    
-
+        use_ddim = True,
     ):  
-        self.use_ddim = False
+        self.use_ddim = use_ddim
         self.use_geometry_only = use_geometry_only
         self.use_global_texture_only = use_global_texture_only
         self.images_folder_path = images_folder_path
@@ -174,17 +173,105 @@ class TrainLoop:
                 output_device=self.device,
                 broadcast_buffers=False,
                 bucket_cap_mb=128,
-                find_unused_parameters=False,
+                find_unused_parameters=True,
             )
         else:
             assert False
 
 
     def process_learnable_kp_selection(self, batch, cond):
+        dev = self.device
+        if 'puzzle_idx' in cond:
+            bs = cond['poly'].shape[0]
+            idx_dim = self.number_larger_than_pieces_and_points_in_puzzle
+            packed_list, lengths, counts = [], [], []
+            packed_loc, packed_glob, packed_gt = [], [], []
+            has_loc = 'local_texture_feats' in cond
+            has_glob = 'global_texture_feats' in cond
+
+            for b in range(bs):
+                n_m = int(cond['num_pieces'][b].item())
+                counts.append(n_m)
+                r_ids = cond['room_indices'][b].argmax(dim=-1)
+                valid_b = cond['src_key_padding_mask'][b] < 0.5
+                for m in range(1, n_m + 1):
+                    mask_m = valid_b & (r_ids == m)
+                    ln = int(mask_m.sum().item())
+                    lengths.append(ln)
+                    packed_list.append(torch.cat([cond['poly'][b, mask_m], cond['geom_feats'][b, mask_m]], dim=-1))
+                    packed_gt.append(cond['trans_rot_gt'][b, mask_m])
+                    if has_loc:
+                        packed_loc.append(cond['local_texture_feats'][b, mask_m])
+                    if has_glob:
+                        packed_glob.append(cond['global_texture_feats'][b, mask_m])
+
+            max_tok = max(counts) * topK
+
+            packed_x = torch.cat(packed_list, dim=0).to(dev, dtype=torch.float32)
+            sel_x, nodes, *_ = self.kp_selection_model(packed_x, lengths=lengths)
+            sel_feats = self.kp_selection_model.last_gated_feats
+            all_gt = torch.cat(packed_gt, dim=0).to(dev, dtype=torch.float32)[nodes]
+            all_loc = torch.cat(packed_loc, dim=0).to(dev, dtype=torch.float32)[nodes] if has_loc else None
+            all_glob = torch.cat(packed_glob, dim=0).to(dev, dtype=torch.float32)[nodes] if has_glob else None
+
+            new_poly = torch.zeros(bs, max_tok, 2, device=dev, dtype=torch.float32)
+            new_geom = torch.zeros(bs, max_tok, 2, device=dev, dtype=torch.float32)
+            new_gt = torch.zeros(bs, max_tok, 4, device=dev, dtype=torch.float32)
+            new_sf = torch.zeros(bs, max_tok, sel_feats.shape[-1], device=dev, dtype=torch.float32) if sel_feats is not None else None
+            new_loc = torch.zeros(bs, max_tok, 512, device=dev, dtype=torch.float32) if has_loc else None
+            new_glob = torch.zeros(bs, max_tok, 512, device=dev, dtype=torch.float32) if has_glob else None
+            gen_mask = torch.ones(bs, max_tok, max_tok, device=dev, dtype=torch.bool)
+            self_mask = torch.ones(bs, max_tok, max_tok, device=dev, dtype=torch.bool)
+            pad_mask = torch.ones(bs, max_tok, device=dev, dtype=torch.float32)
+            room_oh = torch.zeros(bs, max_tok, idx_dim, device=dev, dtype=torch.float32)
+            corn_oh = torch.zeros(bs, max_tok, idx_dim, device=dev, dtype=torch.float32)
+
+            cur = 0
+            for b, n_m in enumerate(counts):
+                nt = n_m * topK
+                sl = slice(cur, cur + nt)
+                new_poly[b, :nt] = sel_x[sl, :2]
+                new_geom[b, :nt] = sel_x[sl, 2:4]
+                new_gt[b, :nt] = all_gt[sl]
+                if new_sf is not None:
+                    new_sf[b, :nt] = sel_feats[sl]
+                if has_loc:
+                    new_loc[b, :nt] = all_loc[sl]
+                if has_glob:
+                    new_glob[b, :nt] = all_glob[sl]
+                gen_mask[b, :nt, :nt] = False
+                pad_mask[b, :nt] = 0.0
+                for m_i in range(n_m):
+                    s0, e0 = m_i * topK, (m_i + 1) * topK
+                    self_mask[b, s0:e0, s0:e0] = False
+                    room_oh[b, s0:e0, min(m_i + 1, idx_dim - 1)] = 1.0
+                    corn_oh[b, s0:e0, :topK] = torch.eye(topK, device=dev)
+                cur += nt
+
+            cond['poly'] = new_poly
+            cond['geom_feats'] = new_geom
+            cond['trans_rot_gt'] = new_gt
+            cond['trans'] = new_gt[..., :2]
+            cond['rots'] = new_gt[..., 2:]
+            cond['gen_mask'] = gen_mask
+            cond['self_mask'] = self_mask
+            cond['src_key_padding_mask'] = pad_mask
+            cond['room_indices'] = room_oh
+            cond['corner_indices'] = corn_oh
+            if new_sf is not None:
+                cond['selector_feats'] = new_sf
+            if has_loc:
+                cond['local_texture_feats'] = new_loc
+            if has_glob:
+                cond['global_texture_feats'] = new_glob
+            return new_gt.transpose(1, 2), cond
+
         x = torch.cat([cond['poly'], cond['geom_feats']], dim=2).to(dist_util.dev())
         selected_x, nodes, score, edge_index, new_batch, batch_ = self.kp_selection_model(x)
         nodes = nodes.view(cond['poly'].shape[0], -1) % cond['poly'].shape[1]
         cond['poly'] = selected_x[:, :2].view(cond['poly'].shape[0], self.mpkdim*topK, cond['poly'].shape[-1]).to(torch.float64)
+        if getattr(self.kp_selection_model, 'last_gated_feats', None) is not None:
+            cond['selector_feats'] = self.kp_selection_model.last_gated_feats.to(torch.float64)
 
 
         cond['gen_mask'] = torch.where(
@@ -248,18 +335,15 @@ class TrainLoop:
         return batch, cond
 
     def _load_and_sync_parameters(self, transfer_learning=False):
-        resume_checkpoint = find_resume_checkpoint() or self.resume_checkpoint
+        resume_checkpoint = self.resume_checkpoint or find_resume_checkpoint()
 
         if resume_checkpoint:
             if self.world_rank == 0:
                 logger.log(f"loading model from checkpoint: {resume_checkpoint}...")
-            state_dict = dist_util.load_state_dict(
-                resume_checkpoint, map_location=self.device
-            )
+            state_dict = torch.load(resume_checkpoint, map_location=self.device, weights_only=True)
             self.model.load_state_dict(state_dict, strict=not transfer_learning)
             
             if not transfer_learning:
-                # Only sync parameters for resuming training
                 self.resume_epoch = parse_resume_step_from_filename(resume_checkpoint)
                 dist_util.sync_params(self.model.parameters())
             else:
@@ -300,90 +384,104 @@ class TrainLoop:
 
 
     def evaluate(self):
-        self.model.eval()  
+        self.model.eval()
         self.kp_selection_model.eval()
         tmp_count = 0
 
-        
-        recals = 0
-        press = 0
-        f1s = 0
-        qposs = 0
-        rmse_trans_old = 0
-        rmse_rotation_old = 0
+        qposs = 0.0
+        rmse_trans_old = 0.0
+        rmse_rotation_old = 0.0
+        puzzle_count = 0
         items = 0
+
+        dataset_obj = getattr(self.val_data, "dataset", None)
+        is_puzzle_fmt = getattr(dataset_obj, "observed_mode", False)
 
         with th.no_grad():
             self.val_data_sampler.set_epoch(0)
             
-            for batch_id, data_batch in enumerate(self.val_data): 
-
+            for batch_id, data_batch in enumerate(self.val_data):
                 if self.world_rank == 0:
                     print(f'\n Batch: {batch_id + 1} / {len(self.val_data)}')
 
-             
                 sample_fn = (
                     self.diffusion.p_sample_loop if not self.use_ddim else self.diffusion.ddim_sample_loop
                 )
 
                 batch, cond = data_batch
-                batch = batch.to(self.device) 
-
+                batch = batch.to(self.device)
                 for key in cond:
-                    cond[key] = cond[key].to(self.device) 
-                
+                    cond[key] = cond[key].to(self.device)
 
                 if self.use_learnable_kp_selection:
                     batch, cond = self.process_learnable_kp_selection(batch, cond)
-                    
+
+                eval_cond = {k: v for k, v in cond.items() if k not in ('trans', 'rots', 'trans_rot_gt')}
+                dfn = make_rigid_denoised_fn(eval_cond) if is_puzzle_fmt else None
                 sample = sample_fn(
                     self.model,
                     batch.shape,
-                    clip_denoised=True,
-                    model_kwargs=cond,
+                    clip_denoised=not is_puzzle_fmt,
+                    denoised_fn=dfn,
+                    model_kwargs=eval_cond,
                 )
 
-                sample_gt = batch.unsqueeze(0) 
-                sample = sample.permute([0, 1, 3, 2])
-                sample_gt = sample_gt.permute([0, 1, 3, 2])
+                if is_puzzle_fmt:
+                    bs = batch.shape[0]
+                    for b in range(bs):
+                        p_idx = int(cond['puzzle_idx'][b].item())
+                        n_m = int(cond['num_pieces'][b].item())
+                        order_b = cond['piece_order'][b, :n_m].cpu().tolist()
+                        pieces_views, size_mm, _ = dataset_obj.observed_records[p_idx]
+                        obs_pieces = [{k: v for k, v in pieces_views[oi][0].items() if k != 'pose'} for oi in order_b]
+                        obs_puz = (obs_pieces, size_mm)
+                        gt_puz = ([pieces_views[oi][0] for oi in order_b], size_mm)
+                        nt = n_m * topK
+                        pred_b = sample[-1, b, :, :nt]
+                        clean_b = separate_colliding_pieces(pred_b, obs_puz, top_k=topK)
+                        aligned_b = self.model.align_pieces(clean_b, obs_puz, self.device, top_k=topK)
+                        sample[-1, b, :, :] = 0.0
+                        sample[-1, b, :, :nt] = aligned_b
 
-                sample = sample.to(self.device)
-                sample_gt = sample_gt.to(self.device)
+                        _, _, q_p = evaluate_puzzle_metrics(aligned_b, gt_puz, top_k=topK)
+                        qposs += q_p
 
-                gt_translation = sample_gt[-1:][:, :, :, :2] 
+                        pad_len = max(self.mpkdim * topK, nt)
+                        p_pad = torch.zeros(1, 1, pad_len, 4, device=self.device)
+                        g_pad = torch.zeros(1, 1, pad_len, 4, device=self.device)
+                        p_pad[0, 0, :nt] = aligned_b.T
+                        g_pad[0, 0, :nt] = batch[b, :, :nt].T
+                        rmse_trans_old += calculate_rmse(g_pad[..., :2], p_pad[..., :2])
+                        rmse_rotation_old += calculate_rotation_angles_and_rmse(p_pad[..., 2:], g_pad[..., 2:])
+                        puzzle_count += 1
+                    continue
+
+                sample_gt = batch.unsqueeze(0)
+                sample = sample.permute([0, 1, 3, 2]).to(self.device)
+                sample_gt = sample_gt.permute([0, 1, 3, 2]).to(self.device)
+
+                gt_translation = sample_gt[-1:][:, :, :, :2]
                 gt_rotation = sample_gt[-1:][:, :, :, 2:]
-                
-                pred_translation = sample[-1:][:, :, :, :2] 
+                pred_translation = sample[-1:][:, :, :, :2]
                 pred_rotation = sample[-1:][:, :, :, 2:]
-
 
                 rmse_trans_old += calculate_rmse(gt_translation, pred_translation)
                 rmse_rotation_old += calculate_rotation_angles_and_rmse(pred_rotation, gt_rotation)
 
+                max_pts_eval = self.mpkdim * topK if self.use_learnable_kp_selection else self.max_num_points
+                gt = save_samples(sample_gt, 'gt', cond, True, tmp_count, ID_COLOR=self.ID_COLOR, save_svg=False, max_num_points=max_pts_eval, device=self.device)
+                pred = save_samples(sample, 'pred', cond, True, tmp_count, ID_COLOR=self.ID_COLOR, save_svg=False, max_num_points=max_pts_eval, device=self.device)
+                qposs += get_metric(gt, pred, cond)
+                items += 1
+                tmp_count += sample_gt.shape[1]
 
-                if self.use_learnable_kp_selection:
-                    gt = save_samples(sample_gt, 'gt', cond, True, tmp_count, ID_COLOR=self.ID_COLOR, save_svg=False, max_num_points=660, device=self.device)
-                    pred = save_samples(sample, 'pred', cond, True, tmp_count, ID_COLOR=self.ID_COLOR, save_svg=False, max_num_points=660, device=self.device)
-                
-                else:
-                    gt = save_samples(sample_gt, 'gt', cond, True, tmp_count, ID_COLOR=self.ID_COLOR, save_svg=False, max_num_points=self.max_num_points, device=self.device)
-                    pred = save_samples(sample, 'pred', cond, True, tmp_count, ID_COLOR=self.ID_COLOR, save_svg=False, max_num_points=self.max_num_points, device=self.device)
-
-                qpos_ = get_metric(gt, pred, cond)
-
-                qposs += qpos_
-    
-
-                items += 1 
-                tmp_count += sample_gt.shape[1]  
-
+            denom = puzzle_count if is_puzzle_fmt else max(items, 1)
             if self.world_rank == 0:
-                print("\n--- Evaluation Metrics ---")
-                print(f"RMSE Rotation: {rmse_rotation_old/items}")
-                print(f"RMSE Translation: {rmse_trans_old/items * 100}")
-                print(f"QPos: {qposs/items}")
-                print("--- Evaluation complete ---")
-        
+                qpos_val = qposs / denom
+                rot_val = rmse_rotation_old / denom
+                trans_val = (rmse_trans_old / denom) * 100
+                print(f"\n{qpos_val:.2f} qpos, rot rmse, {rot_val:.2f}, trans rmse {trans_val:.2f}")
+
         return 
 
 
@@ -480,7 +578,10 @@ class TrainLoop:
                 )
 
             loss = (losses["loss"] * weights).mean()
-            self.mp_trainer.backward(loss)
+            if i + self.microbatch < batch.shape[0]:
+                loss.backward(retain_graph=True)
+            else:
+                self.mp_trainer.backward(loss)
 
 
 
@@ -518,12 +619,12 @@ class TrainLoop:
             state_dict = self.mp_trainer.master_params_to_state_dict(params)
             if self.world_rank == 0:
                 logger.log(f"saving model for epoch: {epoch_num}...")
-                filename = f"model_epoch{epoch_num}.pt"
+                filename = "last.pt"
                 with bf.BlobFile(bf.join(get_blob_logdir(), filename), "wb") as f:
                     th.save(state_dict, f)
                 
                 if self.use_learnable_kp_selection:
-                    filename_kp = filename[:-3]+'_kp.pth'
+                    filename_kp = "last_kp.pth"
                     with bf.BlobFile(bf.join(get_blob_logdir(), filename_kp), "wb") as f:
                         th.save(self.kp_selection_model.nets.state_dict(), f)
 

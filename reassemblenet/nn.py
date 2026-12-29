@@ -14,13 +14,15 @@ def update_ema(target_params, source_params, rate=0.99):
         targ.detach().mul_(rate).add_(src, alpha=1 - rate)
 
 
-def mean_flat(tensor, padding_mask):
+def mean_flat(tensor, padding_mask=None):
     """
     Take the mean over all non-batch dimensions.
     """
-    tensor = tensor * padding_mask.unsqueeze(1)
-    tensor = tensor.mean(dim=list(range(1, len(tensor.shape))))/th.sum(padding_mask, dim=1)
-    return tensor
+    if padding_mask is None:
+        return tensor.mean(dim=list(range(1, len(tensor.shape))))
+    mask = padding_mask.unsqueeze(1).to(tensor.dtype)
+    denom = (mask.sum(dim=list(range(1, len(mask.shape)))) * tensor.shape[1]).clamp_min(1.0)
+    return (tensor * mask).sum(dim=list(range(1, len(tensor.shape)))) / denom
 
 
 def timestep_embedding(timesteps, dim, max_period=10000):

@@ -1,11 +1,23 @@
 import os
 import math
 import json
+from pathlib import Path
 import torch
+import torch.nn.functional as F
 import numpy as np
 from tqdm import tqdm
 from glob import glob
 from torch.utils.data import DataLoader, Dataset, DistributedSampler
+
+
+def contour_geometry(poly):
+    incoming = F.normalize(poly - poly.roll(1, 0), dim=1)
+    outgoing = incoming.roll(-1, 0)
+    tangent = incoming + outgoing
+    angle = torch.atan2(tangent[:, 1], tangent[:, 0]) / torch.pi
+    cross = outgoing[:, 0] * incoming[:, 1] - outgoing[:, 1] * incoming[:, 0]
+    turn = torch.atan2(cross, (incoming * outgoing).sum(1))
+    return torch.stack((angle, turn), dim=1)
 
 
 
@@ -102,6 +114,11 @@ def load_repair_data(
         
     
 
+    elif set_name == 'train_eval':
+        eval_sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=False)
+        eval_loader = DataLoader(dataset, batch_size=batch_size, num_workers=loader_num_workers, drop_last=False, sampler=eval_sampler)
+        return eval_loader, eval_sampler
+
     elif set_name == 'train':
 
         train_data_sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True) 
@@ -156,11 +173,9 @@ class repair(Dataset):
             print(f'self.end_idx : {self.end_idx }')
         
         
-        if set_name == "train":
+        if set_name in ("train", "train_eval"):
             path = f'{dataset_path}/jsons'
-        elif set_name == "test":
-            path = f'{dataset_path}/jsons_test'
-        elif set_name == "val":
+        elif set_name in ("test", "val"):
             path = f'{dataset_path}/jsons_test'
             
         self.use_geometry_only = use_geometry_only
@@ -172,12 +187,69 @@ class repair(Dataset):
         self.use_local_and_global_texture = use_local_and_global_texture
         self.use_geometry_global_local_texture = use_geometry_global_local_texture
         self.use_learnable_kp_selection = use_learnable_kp_selection
-
+        self.number_larger_than_pieces_and_points_in_puzzle = number_larger_than_pieces_and_points_in_puzzle
         
         self.set_name = set_name
         self.rotation = rotation
         self.puzzles = []
         self.rels = []
+        self.observed_mode = False
+        self.observed_records = []
+
+        pt_paths = sorted(glob(f'{path}/*.pt'))
+        if not pt_paths:
+            raise FileNotFoundError(f"No .pt files found in {path}")
+        if pt_paths:
+            scalar = np.core.multiarray.scalar
+            with torch.serialization.safe_globals([
+                scalar, (scalar, "numpy.core.multiarray.scalar"),
+                (scalar, "numpy._core.multiarray.scalar"), np.dtype,
+                type(np.dtype("float64")), type(np.dtype("float32")),
+                type(np.dtype("int64")), type(np.dtype("int32")),
+            ]):
+                first_obj = torch.load(pt_paths[0], map_location="cpu", weights_only=True)
+            if isinstance(first_obj, dict) and first_obj.get("format") == "observed-v1":
+                self.observed_mode = True
+                self.max_num_points = max_num_points
+                self.num_coords = 4
+                for p_file in tqdm(pt_paths, desc='loading data files'):
+                    with torch.serialization.safe_globals([
+                        scalar, (scalar, "numpy.core.multiarray.scalar"),
+                        (scalar, "numpy._core.multiarray.scalar"), np.dtype,
+                        type(np.dtype("float64")), type(np.dtype("float32")),
+                        type(np.dtype("int64")), type(np.dtype("int32")),
+                    ]):
+                        data = torch.load(p_file, map_location="cpu", weights_only=True)
+                    canvas = torch.tensor(data["canvas"], dtype=torch.float32)
+                    origin = canvas / 2.0
+                    scale = canvas.max()
+                    size_mm = scale.repeat(2)
+                    puzzle_name = data.get("puzzle_name", Path(p_file).stem)
+                    pieces_views = []
+                    for views in data.get("pieces", []):
+                        norm_views = []
+                        for v in views:
+                            vc = dict(v)
+                            vc["pose"] = vc["pose"].clone().float()
+                            vc["pose"][:2] = (vc["pose"][:2] - origin) / scale
+                            vc["poly"] = (vc["poly"].clone().float() / scale)
+                            vc["geom_feats"] = contour_geometry(vc["poly"])
+                            norm_views.append(vc)
+                        pieces_views.append(norm_views)
+                    if pieces_views:
+                        self.observed_records.append((pieces_views, size_mm, puzzle_name))
+                self.puzzles = self.observed_records
+                return
+            if (
+                self.use_global_texture_only
+                or self.use_local_texture_only
+                or self.use_geometry_and_global_texture
+                or self.use_geometry_and_local_texture
+                or self.use_local_and_global_texture
+                or self.use_geometry_global_local_texture
+            ):
+                raise ValueError(f"{pt_paths[0]}: unsafe solved-frame ResNet features; rebuild with scripts/process_data.py")
+
         houses = {}
         pairss = {}
         files = glob(f'{path}/*')
@@ -541,6 +613,96 @@ class repair(Dataset):
         return len(self.puzzles)
 
     def __getitem__(self, idx):
+        if getattr(self, "observed_mode", False):
+            pieces_views, size_mm, puzzle_name = self.observed_records[idx]
+            training = self.set_name == "train"
+            gen = None if training else torch.Generator().manual_seed(42 + idx)
+            order = [0] + (torch.randperm(len(pieces_views) - 1, generator=gen) + 1).tolist()
+            idx_dim = self.number_larger_than_pieces_and_points_in_puzzle
+            get_one_hot = lambda x, z: np.eye(z, dtype=np.float32)[min(x, z - 1)]
+
+            rows = []
+            corner_bounds = []
+            num_points = 0
+            for m_pos, orig_i in enumerate(order):
+                views = pieces_views[orig_i]
+                v_idx = torch.randint(len(views), ()).item() if training else 0
+                view = views[v_idx]
+                poly = view["poly"].numpy()
+                n_pts = len(poly)
+                pose = view["pose"].numpy()
+                center = np.repeat(pose[:2][None, :], n_pts, axis=0)
+                angles = np.repeat(pose[2:4][None, :], n_pts, axis=0)
+                piece_index = np.repeat(get_one_hot(m_pos + 1, idx_dim)[None, :], n_pts, axis=0)
+                corner_index = np.stack([get_one_hot(c, idx_dim) for c in range(n_pts)], axis=0)
+                padding_mask = np.ones((n_pts, 1), dtype=np.float32)
+                connections = np.array([[c, (c + 1) % n_pts] for c in range(n_pts)], dtype=np.float32) + num_points
+                corner_bounds.append((num_points, num_points + n_pts))
+                num_points += n_pts
+
+                geom_f = view["geom_feats"].numpy()
+                glob_f = (
+                    np.repeat(view["global_texture_feats"].float().numpy().reshape(1, -1), n_pts, axis=0)
+                    if "global_texture_feats" in view else np.zeros((n_pts, 512), dtype=np.float32)
+                )
+                loc_f = (
+                    view["local_texture_feats"].float().numpy()
+                    if "local_texture_feats" in view else np.zeros((n_pts, 512), dtype=np.float32)
+                )
+
+                if self.use_geometry_global_local_texture or self.use_local_and_global_texture:
+                    r = np.concatenate((center, angles, poly, corner_index, piece_index, padding_mask, connections, geom_f, glob_f, loc_f), axis=1)
+                elif self.use_global_texture_only or self.use_geometry_and_global_texture:
+                    r = np.concatenate((center, angles, poly, corner_index, piece_index, padding_mask, connections, geom_f, glob_f), axis=1)
+                elif self.use_local_texture_only or self.use_geometry_and_local_texture:
+                    r = np.concatenate((center, angles, poly, corner_index, piece_index, padding_mask, connections, geom_f, loc_f), axis=1)
+                else:
+                    r = np.concatenate((center, angles, poly, corner_index, piece_index, padding_mask, connections, geom_f), axis=1)
+                rows.append(r)
+
+            layout = np.concatenate(rows, axis=0)
+            tot_n = len(layout)
+            max_pts = max(self.max_num_points, tot_n)
+            pad_len = max_pts - tot_n
+            if pad_len > 0:
+                layout = np.concatenate((layout, np.zeros((pad_len, layout.shape[1]), dtype=np.float32)), axis=0)
+            gen_mask = np.ones((max_pts, max_pts), dtype=np.float32)
+            gen_mask[:tot_n, :tot_n] = 0.0
+            self_mask = np.ones((max_pts, max_pts), dtype=np.float32)
+            for s_b, e_b in corner_bounds:
+                self_mask[s_b:e_b, s_b:e_b] = 0.0
+
+            arr = layout[:, :4]
+            cond = {
+                'self_mask': self_mask,
+                'gen_mask': gen_mask,
+                'poly': layout[:, 4:6],
+                'corner_indices': layout[:, self.start_idx['corner_index']:self.end_idx['corner_index']],
+                'room_indices': layout[:, self.start_idx['piece_index']:self.end_idx['piece_index']],
+                'src_key_padding_mask': 1.0 - layout[:, self.start_idx['padding_mask']],
+                'connections': layout[:, self.start_idx['connections']:self.end_idx['connections']],
+                'rels': np.zeros((max_pts, 2), dtype=np.float32),
+                'trans': layout[:, 0:2],
+                'rots': layout[:, 2:4],
+                'trans_rot_gt': layout[:, 0:4],
+                'num_pieces': len(order),
+                'puzzle_idx': idx,
+                'piece_order': np.pad(np.array(order, dtype=np.int64), (0, max(0, 64 - len(order))), constant_values=-1)[:64],
+            }
+            if self.use_geometry_global_local_texture or self.use_local_and_global_texture:
+                cond['geom_feats'] = layout[:, -1026:-1024]
+                cond['global_texture_feats'] = layout[:, -1024:-512]
+                cond['local_texture_feats'] = layout[:, -512:]
+            elif self.use_global_texture_only or self.use_geometry_and_global_texture:
+                cond['geom_feats'] = layout[:, -514:-512]
+                cond['global_texture_feats'] = layout[:, -512:]
+            elif self.use_local_texture_only or self.use_geometry_and_local_texture:
+                cond['geom_feats'] = layout[:, -514:-512]
+                cond['local_texture_feats'] = layout[:, -512:]
+            else:
+                cond['geom_feats'] = layout[:, -2:]
+            return np.transpose(arr, [1, 0]).astype(float), cond
+
         arr = self.puzzles[idx][:, :self.num_coords]
 
         trans_rot_gt = self.puzzles[idx][:, 0:4]

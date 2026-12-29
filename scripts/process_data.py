@@ -1,391 +1,167 @@
-import os
+import argparse
 import json
-import numpy as np
-from PIL import Image
-import cv2
+import os
+import warnings
+from pathlib import Path
 
+import cv2
+import numpy as np
 import torch
 import torch.nn as nn
-import matplotlib.pyplot as plt
+import torch.nn.functional as F
 import torchvision.models as models
-import torchvision.transforms as transforms
-
-SEED = 42
-
+from PIL import Image
+from tqdm import tqdm
 
 
-np.random.seed(SEED)
-torch.manual_seed(SEED)
+def isolate_fragment(image):
+    bounds = image.getchannel("A").getbbox()
+    if bounds is None:
+        raise ValueError("Empty fragment alpha mask")
+    crop = image.crop(bounds)
+    rgb = Image.new("RGB", crop.size, "white")
+    rgb.paste(crop, mask=crop.getchannel("A"))
+    return np.asarray(rgb), np.asarray(crop.getchannel("A")), np.array(bounds[:2])
 
 
-model_path = 'feature_extractor.pt'
-
-# Build the model architecture (without final FC)
-resnet18 = models.resnet18()
-resnet18 = nn.Sequential(*list(resnet18.children())[:-1])
-
-if os.path.exists(model_path):
-    print(f"Loading model weights from {model_path}")
-    resnet18.load_state_dict(torch.load(model_path))
-
-
-resnet18.eval()
-
-    
-
-transform = transforms.Compose([
-    transforms.Resize((224, 224)),   
-    transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406],
-                         std=[0.229, 0.224, 0.225]),
-])
+def rotate_observed_view(rgb, alpha, radians):
+    h, w = alpha.shape
+    side = int(np.ceil(np.hypot(w, h))) + 34
+    pivot = np.array([(w - 1) / 2.0, (h - 1) / 2.0])
+    matrix = cv2.getRotationMatrix2D(tuple(pivot), -np.degrees(radians), 1.0)
+    matrix[:, 2] += (side - 1) / 2.0 - pivot
+    image = cv2.warpAffine(rgb, matrix, (side, side), borderValue=(255, 255, 255))
+    mask = cv2.warpAffine(alpha, matrix, (side, side))
+    return image, mask, cv2.invertAffineTransform(matrix)
 
 
+def extract_boundary_keypoints(image, mask, count, rng):
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    contours, _ = cv2.findContours((mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    contour = max(contours, key=cv2.contourArea)[:, 0]
+    response = cv2.dilate(cv2.cornerHarris(gray, 2, 3, 0.04), None)
+    candidates = contour[response[contour[:, 1], contour[:, 0]] > 0.001 * response.max()]
+    if len(np.unique(candidates, axis=0)) < 20:
+        warnings.warn("Fewer than 20 distinct Harris candidates; sampling full boundary")
+        candidates = contour
+    distances = np.full(len(candidates), np.inf)
+    index = rng.integers(len(candidates))
+    indices = []
+    for _ in range(min(count, len(candidates))):
+        indices.append(index)
+        distances = np.minimum(distances, np.square(candidates - candidates[index]).sum(1))
+        index = distances.argmax()
+        if distances[index] == 0:
+            break
+    if len(indices) < 20:
+        raise ValueError("Fewer than 20 distinct boundary points")
+    xy = candidates[sorted(indices)]
+    x, y = xy.T
+
+    def derivative(source, dx, dy):
+        return cv2.Sobel(source, cv2.CV_32F, dx, dy)[y, x]
+
+    angle = np.arctan2(derivative(gray, 0, 1), derivative(gray, 1, 0))
+    xx, yy, cross = derivative(gray, 2, 0), derivative(gray, 0, 2), derivative(gray, 1, 1)
+    curvature = (xx + yy) ** 2 / (xx * yy - cross ** 2 + 1e-6)
+    geometry = np.stack((angle / np.pi, np.arctan(curvature) * (2.0 / np.pi)), axis=1)
+    return xy, geometry
 
 
-scale_factor = 0.0001
-maxKP = 100
+@torch.no_grad()
+def encode_resnet_features(model, image, mask, xy, device):
+    x, y, w, h = cv2.boundingRect(mask)
+    side = max(w, h)
+    square = np.full((side, side, 3), 255, dtype=np.uint8)
+    dy, dx = (side - h) // 2, (side - w) // 2
+    square[dy:dy + h, dx:dx + w] = image[y:y + h, x:x + w]
+    whole = torch.from_numpy(cv2.resize(square, (224, 224), interpolation=cv2.INTER_AREA))[None]
+    padded = cv2.copyMakeBorder(image, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+    patches = torch.from_numpy(np.stack([padded[int(j):int(j) + 32, int(i):int(i) + 32] for i, j in xy]))
 
-# Harris parameters
-blockSize = 2
-ksize = 3
-k = 0.04
-
-epsilon = 1e-6
-
-
-def extract_global_feature(pil_image):
-    # Convert RGBA to RGB if needed
-    if pil_image.mode == 'RGBA':
-        pil_image = pil_image.convert('RGB')
-    input_tensor = transform(pil_image).unsqueeze(0) 
-    with torch.no_grad():
-        feat = resnet18(input_tensor)  
-    feat = feat.squeeze().cpu().tolist() 
-    return feat
+    local = F.interpolate(patches.to(device).permute(0, 3, 1, 2).float(), size=(224, 224), mode="bilinear", align_corners=False)
+    batch = torch.cat((whole.to(device).permute(0, 3, 1, 2).float(), local))
+    mean = batch.new_tensor([0.485, 0.456, 0.406])[None, :, None, None]
+    std = batch.new_tensor([0.229, 0.224, 0.225])[None, :, None, None]
+    normalized = ((batch / 255.0 - mean) / std).to(next(model.parameters()).dtype).contiguous()
+    feats = model(normalized).flatten(1).float().cpu()
+    return feats[:1].clone(), feats[1:].clone()
 
 
-
-def extract_local_patch_feature(image_np, keypoint, patch_size=32, resnet_model=None, transform=None):
-    """
-    Extract a square patch around the keypoint from image_np, pad with white if needed,
-    and compute feature vector using pretrained ResNet-18.
-    
-    Args:
-        image_np (np.array): H x W x 3 RGB image
-        keypoint (tuple): (x, y) coordinates of keypoint
-        patch_size (int): size of square patch to extract
-        resnet_model (torch.nn.Module): pretrained ResNet-18 model (without final layer)
-        transform (torchvision.transforms.Compose): preprocessing transforms for ResNet input
-    
-    Returns:
-        np.array: 512-dimensional feature vector
-    """
-    x, y = keypoint
-    half_patch = patch_size // 2
-    
-    x1 = max(x - half_patch, 0)
-    y1 = max(y - half_patch, 0)
-    x2 = min(x + half_patch + 1, image_np.shape[1])
-    y2 = min(y + half_patch + 1, image_np.shape[0])
-    
-    patch = image_np[y1:y2, x1:x2]
-    
-    # Pad if patch is smaller than expected
-    bottom_pad = max(0, patch_size - patch.shape[0])
-    right_pad = max(0, patch_size - patch.shape[1])
-    
-    if bottom_pad > 0 or right_pad > 0:
-        patch = cv2.copyMakeBorder(patch, 0, bottom_pad, 0, right_pad,
-                                   borderType=cv2.BORDER_CONSTANT,
-                                   value=(255, 255, 255))
-
-    
-    patch_pil = Image.fromarray(patch).convert('RGB')
-    
-    
-    
-    # plt.imshow(patch_pil)
-    # plt.title("Patch")
-    # plt.axis("off")
-    # plt.show()
+def encode_sprite(image, mask, center, canvas):
+    x, y, w, h = cv2.boundingRect(mask)
+    rgba = cv2.cvtColor(image[y:y + h, x:x + w], cv2.COLOR_RGB2BGRA)
+    rgba[..., 3] = mask[y:y + h, x:x + w]
+    ok, encoded = cv2.imencode(".png", rgba)
+    if not ok:
+        raise ValueError("Could not encode fragment sprite")
+    return encoded.tobytes(), (center - [x, y]).tolist(), max(canvas)
 
 
-    
-    input_tensor = transform(patch_pil).unsqueeze(0)
-    
-    with torch.no_grad():
-        feat = resnet_model(input_tensor)
-    
-    feat = feat.squeeze().cpu().tolist()
-    
-    return feat
-
-
-def load_data_json(json_path):
-    with open(json_path, 'r') as f:
-        return json.load(f)
-
-def sort_polygon_points(points):
-    centroid = np.mean(points, axis=0)
-    sorted_points = sorted(points, key=lambda p: np.arctan2(p[1] - centroid[1], p[0] - centroid[0]))
-    return np.array(sorted_points)
-
-
-def farthest_point_sampling(points, k):
-    if len(points) == 0:
-        return points
-    k = min(k, len(points))
-    sampled_indices = [np.random.choice(len(points))]
-    for _ in range(1, k):
-        distances = np.min(np.linalg.norm(points[:, np.newaxis] - points[sampled_indices], axis=2), axis=1)
-        sampled_indices.append(np.argmax(distances))
-    return points[sampled_indices]
-
-
-
-def draw_keypoints_on_image(image_path, kp_data, output_path, radius=5, color=(0, 255, 0), thickness=2):
-    image = cv2.imread(image_path)
-    if image is None:
-        print(f"Error: could not load image at {image_path}")
-        return
-
-    # with open(json_path, 'r') as f:
-    #     kp_data = json.load(f)
-
-    for key, points in kp_data.items():
-        if key == "0":
-            continue
-        for point in points[:-1]:   # cause last is global feature
-            
-            if isinstance(point, list) and isinstance(point[0], list) and len(point[0]) == 2:
-                x, y = point[0]
-                cv2.circle(image, (int(x), int(y)), radius, color, thickness)
-
-                # Optional: draw edge direction arrow using angle
-                if len(point) >= 2:
-                
-                    angle, curvature = point[1]
-                    dx = int(10 * np.cos(np.deg2rad(angle)))
-                    dy = int(10 * np.sin(np.deg2rad(angle)))
-                    cv2.arrowedLine(image, (int(x), int(y)), (int(x + dx), int(y + dy)), (0, 0, 255), 1)
-
-    cv2.imwrite(output_path, image)
-    print(f"Saved image with keypoints to: {output_path}")
-
-
-
-
-def construct_puzzle_image(puzzle_folder, save_folder, json_save_folder, kp_visual_folder, puzzle_counter):
-    
-    json_path = os.path.join(puzzle_folder, 'data.json')
-    data = load_data_json(json_path)
-    fragments = data['fragments']
-
+def process_puzzle(folder, model, views, count, device, rng, save_sprites=False):
+    with (folder / "data.json").open() as stream:
+        fragments = json.load(stream)["fragments"]
     pieces = []
-    keypoints_data = {}
+    canvas = None
+    for i, fragment in enumerate(fragments):
+        path = folder / Path(fragment["filename"]).with_suffix(".png").name
+        with Image.open(path) as source:
+            if source.mode != "RGBA" or (canvas and canvas != source.size):
+                raise ValueError(f"{path}: expected RGBA fragments on a shared canvas")
+            canvas = source.size
+            rgb, alpha, offset = isolate_fragment(source)
+        samples = []
+        for _ in range(1 if i == 0 else views):
+            angle = 0.0 if i == 0 else rng.uniform(-np.pi, np.pi)
+            image, mask, inverse = rotate_observed_view(rgb, alpha, angle)
+            xy, geom = extract_boundary_keypoints(image, mask, count, rng)
+            global_feat, local_feat = encode_resnet_features(model, image, mask, xy, device)
+            center = xy.mean(0)
+            target = inverse @ np.append(center, 1) + offset
+            samples.append(dict(
+                poly=torch.tensor(xy - center, dtype=torch.float32),
+                geom_feats=torch.from_numpy(geom),
+                local_texture_feats=local_feat,
+                global_texture_feats=global_feat,
+                pose=torch.tensor([*target, np.cos(angle), -np.sin(angle)], dtype=torch.float32),
+            ))
+            if save_sprites:
+                samples[-1]["sprite"] = encode_sprite(image, mask, center, canvas)
+        pieces.append(samples)
+    return dict(format="observed-v1", puzzle_name=folder.name, canvas=canvas, pieces=pieces)
 
-    for idx, frag in enumerate(fragments, start=1):
-        img_name = frag['filename'].replace('.obj', '.png')
-        img_path = os.path.join(puzzle_folder, img_name)
-        if not os.path.exists(img_path):
-            print(f"Warning: Image {img_name} not found in {puzzle_folder}")
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, default=Path("path/to/RePAIR"))
+    parser.add_argument("--output", type=Path, default=Path("repair_processed"))
+    parser.add_argument("--weights", type=Path, default=Path("feature_extractor.pt"))
+    parser.add_argument("--views", type=int, default=4)
+    parser.add_argument("--points", type=int, default=100)
+    parser.add_argument("--split", choices=("train", "test", "both"), default="both")
+    args = parser.parse_args()
+
+    cv2.setNumThreads(2)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    encoder = nn.Sequential(*list(models.resnet18(weights=None).children())[:-1])
+    if args.weights.exists():
+        encoder.load_state_dict(torch.load(args.weights, map_location="cpu", weights_only=True))
+    encoder.eval().to(device)
+    args.output.mkdir(parents=True, exist_ok=True)
+
+    for split, name, views, seed in (("test", "jsons_test", 1, 43), ("train", "jsons", args.views, 42)):
+        if args.split not in ("both", split):
             continue
-
-        img_pil = Image.open(img_path).convert('RGBA')
-        x, y = frag['pixel_position'][0], frag['pixel_position'][1]
-        x_scaled = x * scale_factor
-        y_scaled = y * scale_factor
-        pieces.append((img_pil, x_scaled, y_scaled, idx, img_name))
-
-    if not pieces:
-        print(f"No pieces loaded for {puzzle_folder}")
-        return
-
-    min_x = min(p[1] for p in pieces)
-    min_y = min(p[2] for p in pieces)
-    max_x = max(p[1] + p[0].width for p in pieces)
-    max_y = max(p[2] + p[0].height for p in pieces)
-    width = int(max_x - min_x)
-    height = int(max_y - min_y)
-
-    solution_np = np.ones((height, width, 4), dtype=np.uint8) * 255  # RGBA
-    puzzle_name = os.path.basename(puzzle_folder)
-    keypoints_data["puzzle_name"] = puzzle_name
-    keypoints_data["0"] = [height, width]
-
-    for img_pil, x, y, idx, img_name in pieces:
-        
-        # Extract global feature for this piece
-        global_feature = extract_global_feature(img_pil)
-
-
-
-        pos_x = int(x - min_x)
-        pos_y = int(y - min_y)
-        img_np = np.array(img_pil)
-
-        if img_np.shape[2] == 4:
-            alpha_channel = img_np[..., 3]
-            mask = alpha_channel > 0
-        else:
-            mask = np.any(img_np != 0, axis=-1)
-
-        non_zero_coords = np.argwhere(mask)
-        
-
-        for coord in non_zero_coords:
-            canvas_y = pos_y + coord[0]
-            canvas_x = pos_x + coord[1]
-            if 0 <= canvas_y < height and 0 <= canvas_x < width:
-                solution_np[canvas_y, canvas_x] = img_np[coord[0], coord[1]]
-
-        gray_piece = cv2.cvtColor(img_np[:, :, :3], cv2.COLOR_RGB2GRAY)
-        harris_corners = cv2.cornerHarris(gray_piece, blockSize, ksize, k)
-        harris_corners = cv2.dilate(harris_corners, None)
-        threshold = 0.001 * harris_corners.max()
-        corners = np.argwhere(harris_corners > threshold)
-        
-        
-        
-        
-        
-        # Find contours — piece boundaries
-        contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        boundary_mask = np.zeros_like(mask, dtype=np.uint8)
-
-        cv2.drawContours(boundary_mask, contours, -1, 255, 1)
-        
-        # Filter corners to keep only those on boundaries
-        filtered_keypoints = []
-        for y_c, x_c in corners:
-            if boundary_mask[y_c, x_c] != 0:  # corner lies on piece boundary
-                # filtered_keypoints.append([pos_x + x_c, pos_y + y_c])
-                filtered_keypoints.append([x_c, y_c])
-
-        
-        
-        keypoints = filtered_keypoints
-
-
-
-
-        keypoints_np = farthest_point_sampling(np.array(keypoints), maxKP)
-        keypoints_np = sort_polygon_points(keypoints_np)
-        
-        # Compute gradients using Sobel on grayscale piece
-        Gx = cv2.Sobel(gray_piece, cv2.CV_64F, 1, 0, ksize=3)
-        Gy = cv2.Sobel(gray_piece, cv2.CV_64F, 0, 1, ksize=3)
-        
-        # Compute second derivatives (Hessian)
-        Ixx = cv2.Sobel(Gx, cv2.CV_64F, 1, 0, ksize=3)
-        Iyy = cv2.Sobel(Gy, cv2.CV_64F, 0, 1, ksize=3)
-        Ixy = cv2.Sobel(Gx, cv2.CV_64F, 0, 1, ksize=3)
-        
-        corner_features = []
-        for (x, y) in keypoints_np:
-            # Make sure x,y are integer indices inside image bounds
-            ix, iy = int(round(x)), int(round(y))
-            if 0 <= ix < gray_piece.shape[1] and 0 <= iy < gray_piece.shape[0]:
-                angle = np.arctan2(Gy[iy, ix], Gx[iy, ix]) * (180 / np.pi)
-                detH = (Ixx[iy, ix] * Iyy[iy, ix]) - (Ixy[iy, ix] ** 2)
-                traceH = Ixx[iy, ix] + Iyy[iy, ix]
-                
-                curvature = (traceH ** 2) / (detH + epsilon)
-
-                
-
-            else:
-                angle, curvature = 0.0, 0.0
-            
-            
-            # Extract local patch feature from the original RGB piece image
-            local_feature = extract_local_patch_feature(img_np, (ix, iy), patch_size=32, resnet_model=resnet18, transform=transform)
-            
-            corner_features.append([[int(x + pos_x), int(y + pos_y)], [round(angle, 2), round(curvature, 2)], local_feature])
-        
-        corner_features.append(['piece_name', img_name])
-        corner_features.append(['global', global_feature])
-        keypoints_data[str(idx)] = corner_features
-
-        
-        
-        
-        
-        
-        
-    # raw_image_path = os.path.join(save_folder, f"{puzzle_name}_solution.png")
-    # #Save reconstructed puzzle image
-    # os.makedirs(save_folder, exist_ok=True)
-    # cv2.imwrite(raw_image_path, cv2.cvtColor(solution_np, cv2.COLOR_RGBA2BGRA))
-    # print(f"Saved solution image at: {raw_image_path}")
-
-    # Save JSON
-    os.makedirs(json_save_folder, exist_ok=True)
-    json_path_out = os.path.join(json_save_folder, f"{puzzle_name}.json")
-    # with open(json_path_out, 'w') as jf:
-    #     json.dump(keypoints_data, jf, indent=2)
-        
-    print(f"Saved keypoints JSON at: {json_path_out}")
-    torch.save(keypoints_data, os.path.join(json_save_folder, f"data_{puzzle_counter}.pt"))
-    
-
-    # #Save visualized keypoints image
-    # os.makedirs(kp_visual_folder, exist_ok=True)
-    # visual_output_path = os.path.join(kp_visual_folder, f"{puzzle_name}_KP.png")
-    # draw_keypoints_on_image(raw_image_path, keypoints_data, visual_output_path)
-
-def process_all_puzzles(root_folder, save_folder, json_save_folder, kp_visual_folder):
-    puzzle_counter = 0
-    for entry in os.listdir(root_folder):
-        puzzle_folder = os.path.join(root_folder, entry)
-        if os.path.isdir(puzzle_folder) and entry.startswith('puzzle_'):
-            construct_puzzle_image(puzzle_folder, save_folder, json_save_folder, kp_visual_folder, puzzle_counter)
-            puzzle_counter = puzzle_counter + 1
-
-
+        target = args.output / name
+        target.mkdir(parents=True, exist_ok=True)
+        puzzles = sorted((args.root / split).glob("puzzle_*"))
+        for i, folder in enumerate(tqdm(puzzles, desc=split)):
+            data = process_puzzle(
+                folder, encoder, views, args.points, device,
+                np.random.default_rng([seed, i]), save_sprites=(split == "test"),
+            )
+            torch.save(data, target / f"data_{i:03d}.pt")
 
 
 if __name__ == "__main__":
-    
-    created_dataset_path = 'RePAIR_dataset'
-    
-    print('\n----------- TRAIN -----------')
-    root_puzzle_folder = r"RePAIR_V2/2D_FINAL/2d_fixed/train"
-    save_gt_folder = f"{created_dataset_path}/train_gt_saved"
-    save_json_folder = f"{created_dataset_path}/train_kpLocal_jsons_saved"
-    save_kp_vis_folder = f"{created_dataset_path}/train_kp_images_saved"
-
-    os.makedirs(save_gt_folder, exist_ok=True)
-    os.makedirs(save_json_folder, exist_ok=True)
-    os.makedirs(save_kp_vis_folder, exist_ok=True)
-
-    process_all_puzzles(root_puzzle_folder, save_gt_folder, save_json_folder, save_kp_vis_folder)
-    
-    
-    print('\n----------- TEST -----------')
-    root_puzzle_folder = r"RePAIR_V2/2D_FINAL/2d_fixed/test"
-    save_gt_folder = f"{created_dataset_path}/test_gt_saved"
-    save_json_folder = f"{created_dataset_path}/test_kpLocal_jsons_saved"
-    save_kp_vis_folder = f"{created_dataset_path}/test_kp_images_saved"
-
-    os.makedirs(save_gt_folder, exist_ok=True)
-    os.makedirs(save_json_folder, exist_ok=True)
-    os.makedirs(save_kp_vis_folder, exist_ok=True)
-
-    process_all_puzzles(root_puzzle_folder, save_gt_folder, save_json_folder, save_kp_vis_folder)
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
-    
+    main()

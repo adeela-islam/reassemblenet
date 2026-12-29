@@ -135,6 +135,7 @@ class TopKPooling(torch.nn.Module):
         edge_attr: Optional[Tensor] = None,
         batch: Optional[Tensor] = None,
         attn: Optional[Tensor] = None,
+        rank_raw: bool = False,
     ) -> Tuple[Tensor, Tensor, Optional[Tensor], Tensor, Tensor, Tensor]:
         r"""
         Args:
@@ -156,11 +157,13 @@ class TopKPooling(torch.nn.Module):
         score = (attn * self.weight).sum(dim=-1)
 
         if self.min_score is None:
-            score = self.nonlinearity(score / self.weight.norm(p=2, dim=-1)) # type: ignore
+            projection = score / self.weight.norm(p=2, dim=-1)
+            score = self.nonlinearity(projection)
         else:
             #score = softmax(score, batch)
             score = sigmoid(score)
-        perm = topk(score, self.ratio, batch, self.min_score)
+        ranking = projection if rank_raw and self.min_score is None else score
+        perm = topk(ranking, self.ratio, batch, self.min_score)
         x = x[perm] * score[perm].view(-1, 1)
         x = self.multiplier * x if self.multiplier != 1 else x
 
@@ -168,7 +171,7 @@ class TopKPooling(torch.nn.Module):
         edge_index, edge_attr = filter_adj(edge_index, edge_attr, perm,
                                            num_nodes=score.size(0))
 
-        return x, edge_index, edge_attr, batch, perm, score
+        return x, edge_index, edge_attr, batch, perm, ranking
 
     def __repr__(self) -> str:
         if self.min_score is None:

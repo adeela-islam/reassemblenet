@@ -86,7 +86,7 @@ class Transformer_student(nn.Module):
 
 
         
-    def forward(self, xy_pos, edge_index, batch):
+    def forward(self, xy_pos, edge_index, batch, gated_keypoints=False):
         # MLP
         combined_feats = self.mlp(xy_pos) # da modificare
         
@@ -98,7 +98,10 @@ class Transformer_student(nn.Module):
 
 
         # Pooling
-        feats, edge_index, _, batch, nodes, score = self.TopKPooling(feats, edge_index, None, batch)
+        feats, edge_index, _, batch, nodes, score = self.TopKPooling(
+            feats, edge_index, None, batch, rank_raw=gated_keypoints)
+        if gated_keypoints:
+            return feats, nodes, score, edge_index, batch
 
 
         clamped_score = ClampToOneSTE.apply(score.view(-1, 1))
@@ -120,7 +123,8 @@ class K_Point_Selector(nn.Module):
         min_score = None,
         ratio = 0.1,
         freeze_backbone=True,
-        backbone_weights_path=None  # Add a parameter for the weights path
+        backbone_weights_path=None,
+        gated_keypoints=True,
         #virt_nodes=4,
         ) -> None:
 
@@ -129,9 +133,12 @@ class K_Point_Selector(nn.Module):
         # load the weight of the backbone
         self.nets = Transformer_student(input_channels, output_channels, hidden_channels, n_layers, min_score, ratio)
         if backbone_weights_path:
-            self.nets.load_state_dict(torch.load(backbone_weights_path))
+            sd = torch.load(backbone_weights_path, map_location="cpu", weights_only=True)
+            if "selector" in sd and isinstance(sd["selector"], dict):
+                sd = sd["selector"]
+            sd = {k.removeprefix("nets."): v for k, v in sd.items()}
+            self.nets.load_state_dict(sd)
             print(f"Loaded weights from {backbone_weights_path}")
-        #self.freeze_backbone = freeze_backbone
         # Freeze the backbone if not trainable
         if freeze_backbone:
             for param in self.nets.parameters():
@@ -139,40 +146,57 @@ class K_Point_Selector(nn.Module):
             print("Backbone model frozen.")
         self.max_num_pieces = max_num_pieces
         self.ratio = ratio
+        self.gated_keypoints = gated_keypoints
+        self.last_gated_feats = None
 
-    def forward(self, x):
+    def forward(self, x, lengths=None):
+        if lengths is not None:
+            counts = torch.tensor(lengths, device=x.device)
+            batch = torch.arange(len(lengths), device=x.device).repeat_interleave(
+                counts, output_size=x.size(0))
+            edges = counts.square()
+            edge_count = sum(n * n for n in lengths)
+            graph = torch.arange(len(lengths), device=x.device).repeat_interleave(
+                edges, output_size=edge_count)
+            local = torch.arange(edge_count, device=x.device) - (edges.cumsum(0) - edges)[graph]
+            size = counts[graph]
+            offset = (counts.cumsum(0) - counts)[graph]
+            edge_index = torch.stack((local // size, local % size)) + offset
+            selected, nodes, scores, edge_idx_out, new_batch = self.nets(
+                x.float(), edge_index.long(), batch.long(), gated_keypoints=self.gated_keypoints)
+            if isinstance(self.ratio, int) and nodes.numel() == len(lengths) * self.ratio:
+                grouped = nodes.view(len(lengths), self.ratio)
+                order = grouped.argsort(dim=1)
+                perm = (order + torch.arange(len(lengths), device=x.device)[:, None] * self.ratio).reshape(-1)
+                nodes = nodes[perm]
+                selected = selected[perm]
+                scores = scores[perm]
+            self.last_gated_feats = selected if self.gated_keypoints else None
+            return x[nodes], nodes, scores, edge_idx_out, new_batch, batch
+
         B, K, features = x.size()
         T = K//self.max_num_pieces # number of keypoints for each singular graph
         batch_size = B * self.max_num_pieces  # Total number of singular graphs 
 
-        # dimesion of x is [B, K, features] to [B *max_num_pieces, max_number_of_keypoints, features]
-        # where max_number_of_keypoints = K//max_num_pieces and B*max_num_pieces are all the singular graphs
-        x = x.reshape(batch_size*T, features)
+        x_flat = x.reshape(batch_size*T, features).to(x.device, dtype=torch.float)
+        batch = torch.arange(batch_size, device=x.device, dtype=torch.long).repeat_interleave(T)
+        edge_index = torch.cartesian_prod(
+            torch.arange(T, device=x.device), torch.arange(T, device=x.device)
+        ).T.repeat(1, batch_size)
+        offset = (torch.arange(batch_size, device=x.device) * T).repeat_interleave(T * T).repeat(2, 1)
+        edge_index = (edge_index + offset).long()
 
-        # Now I have to create the batch list
-        batch = torch.arange(batch_size).repeat_interleave(T).to(x.device)
-
-
-        # Create fully connected graph for a single graph (T nodes)
-        edge_index = torch.cartesian_prod(torch.arange(T), torch.arange(T)).T.repeat(1, batch_size)  # Shape: [2, batch_size * T*T]
-
-        # Compute offset for each batch graph
-        offset = torch.arange(batch_size) * T  # Offset per graph
-        offset = offset.repeat_interleave(T * T).repeat(2, 1)  # Match edge count and create [2, B*T*T]
-
-        # Apply offset to edge index
-        edge_index = edge_index + offset
-
-        # Ensure all tensors have the same dtype
-        edge_index = edge_index.to(x.device, dtype=torch.long)
-        x = x.to(x.device, dtype=torch.float)
-        batch = batch.to(x.device, dtype=torch.long)
-        # Now I have to process the singular graphs
-        x, nodes, score, edge_index, new_batch = self.nets(x, edge_index, batch)
-        # Now x has shape [B*max_num_pieces*ratio, features]
-        #x = x.reshape(B, self.max_num_pieces*self.ratio, features)
-
-        return x, nodes, score, edge_index, new_batch, batch
+        gated_out, nodes, score, edge_idx_out, new_batch = self.nets(
+            x_flat, edge_index, batch, gated_keypoints=self.gated_keypoints)
+        if isinstance(self.ratio, int) and nodes.numel() == batch_size * self.ratio:
+            grouped = nodes.view(batch_size, self.ratio)
+            order = grouped.argsort(dim=1)
+            perm = (order + torch.arange(batch_size, device=x.device)[:, None] * self.ratio).reshape(-1)
+            nodes = nodes[perm]
+            gated_out = gated_out[perm]
+        self.last_gated_feats = gated_out.view(B, self.max_num_pieces * self.ratio, -1) if self.gated_keypoints else None
+        x_sel = x_flat[nodes]
+        return x_sel, nodes, score, edge_idx_out, new_batch, batch
     
 
 

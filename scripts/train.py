@@ -38,10 +38,9 @@ def str2bool(v):
     
 
 def setup():
+    torch.cuda.set_device(LOCAL_RANK)
     dist.init_process_group('nccl', rank=WORLD_RANK, world_size=WORLD_SIZE)
 
-    # seed stuff for reproducibility (same initializations, optimizers steps, sampling, etc...)
-    # https://grsahagian.medium.com/what-is-random-state-42-d803402ee76b#:~:text=The%20number%2042%20is%20sort,over%20the%20period%20of%207.5
     torch.manual_seed(42)
     np.random.seed(42)
     torch.cuda.manual_seed(42)
@@ -65,16 +64,16 @@ def get_args():
     parser.add_argument("--condition_channels", type=int, default=258, help="Conditioning channels")
     parser.add_argument("--diffusion_steps", type=int, default=600, help="Number of diffusion steps")
     parser.add_argument("--rotation", type=str2bool, default=True, help="Enable rotation")
-    parser.add_argument("--max_num_points", type=int, default=3300, help="Maximum number of points")
+    parser.add_argument("--max_num_points", type=int, default=4800, help="Maximum number of points")
     parser.add_argument("--max_pieces_in_any_puzzle_plus5", type=int, default=49, help="integer")
     parser.add_argument("--number_larger_than_pieces_and_points_in_puzzle", type=int, default=128, help="Number greater than max pieces & points in puzzle")
 
     parser.add_argument("--exp_name", type=str, default="Exp_RePAIR", help="Experiment name")
     parser.add_argument("--dataset", type=str, default="repair", help="Dataset name")
-    parser.add_argument("--dataset_path", type=str, default="/home/aislam/A_PuzzFus_FinishingLine/FinishingLine_Datasets/RePAIR_all_geom_local_global_Texture_harris_FPS_20", help="Dataset path")
+    parser.add_argument("--dataset_path", type=str, default="repair_processed", help="Dataset path")
     parser.add_argument("--transfer_learning", type=str2bool, default=False, help="Enable transfer learning")
-    parser.add_argument("--is_validate", type=str2bool, default=True, help="Enable validation during training")
-    parser.add_argument("--set_name", type=str, default="train", help="Dataset split name (train/test/val)")
+    parser.add_argument("--is_validate", type=str2bool, default=False, help="Enable validation during training")
+    parser.add_argument("--set_name", type=str, default="", help="Dataset split name (train/test/val)")
     
     parser.add_argument("--ema_rate", type=str, default="0.9999", help="EMA rate")
     parser.add_argument("--fp16_scale_growth", type=float, default=0.001, help="FP16 scale growth")
@@ -103,7 +102,7 @@ def get_args():
 
     parser.add_argument("--use_geometry_only", type=str2bool, default=False, help="Use geometry features only")
     parser.add_argument("--use_global_texture_only", type=str2bool, default=False, help="Use global texture only")
-    parser.add_argument("--images_folder_path", type=str, default="/home/aislam/A_PuzzFus_FinishingLine/FinishingLine_Datasets/Original_2DRePAIR_train_test_split", help="Path to images folder")
+    parser.add_argument("--images_folder_path", type=str, default="path/to/RePAIR", help="Path to images folder")
     parser.add_argument("--use_local_texture_only", type=str2bool, default=False, help="Use local texture only")
     parser.add_argument("--use_geometry_and_global_texture", type=str2bool, default=False, help="Use geometry and global texture")
     parser.add_argument("--use_geometry_and_local_texture", type=str2bool, default=False, help="Use geometry and local texture")
@@ -112,6 +111,7 @@ def get_args():
     parser.add_argument("--use_learnable_kp_selection", type=str2bool, default=False, help="Use learnable keypoint selection")
     parser.add_argument("--eval_interval", type=int, default=20, help="Evaluation interval")
     parser.add_argument("--is_kpoint_selection", type=str2bool, default=False, help="Use learnable keypoint selection")
+    parser.add_argument("--use_ddim", type=str2bool, default=True, help="Use DDIM deterministic sampling during evaluation")
 
     args = parser.parse_args()
     return args
@@ -120,6 +120,8 @@ def get_args():
 def main():
 
     args = get_args()
+    if args.mode == "test" and args.use_ddim and not args.timestep_respacing:
+        args.timestep_respacing = "ddim50"
         
     update_arg_parser(args)
 
@@ -153,18 +155,18 @@ def main():
         logger.log("creating data loader...")
 
     if args.mode == "test":
-        kp_selection_model = K_Point_Selector(max_num_pieces=33, 
+        kp_selection_model = K_Point_Selector(max_num_pieces=48, 
                                         input_channels=4, hidden_channels=32, output_channels=2, ratio=20, min_score=None, freeze_backbone=True,
-                                        backbone_weights_path=args.kp_path).to(dist_util.dev())
+                                        backbone_weights_path=args.kp_path).to(f'cuda:{LOCAL_RANK}')
 
-        # Load test set instead of training or validation
+        eval_split_name = 'train_eval' if args.set_name == 'train' else (args.set_name or 'test')
         test_data, test_data_sampler = load_repair_data(
                 batch_size=args.batch_size,
-                set_name='test',
+                set_name=eval_split_name,
                 rotation=args.rotation,
                 dataset_path = args.dataset_path,
                 max_num_points = args.max_num_points,
-                maxcount = 33,
+                maxcount = 48,
                 number_larger_than_pieces_and_points_in_puzzle = args.number_larger_than_pieces_and_points_in_puzzle,
                 device=f'cuda:{LOCAL_RANK}',
                 loader_num_workers=args.loader_num_workers,
@@ -209,7 +211,7 @@ def main():
             lr_anneal_steps=args.lr_anneal_steps,
             device=f'cuda:{LOCAL_RANK}',
             max_num_points=args.max_num_points,
-            mpkdim=33,
+            mpkdim=48,
             number_larger_than_pieces_and_points_in_puzzle=args.number_larger_than_pieces_and_points_in_puzzle,
             use_geometry_only=args.use_geometry_only,
             use_global_texture_only=args.use_global_texture_only,
@@ -221,26 +223,28 @@ def main():
             use_geometry_global_local_texture=args.use_geometry_global_local_texture,
             use_learnable_kp_selection=args.use_learnable_kp_selection,
             eval_interval=args.eval_interval,
+            use_ddim=args.use_ddim,
         )
         
-        trainer.evaluate() 
+        trainer.evaluate()
+        cleanup()
         return
 
 
 
-    kp_selection_model = K_Point_Selector(max_num_pieces=33, 
+    kp_selection_model = K_Point_Selector(max_num_pieces=48, 
                                         input_channels=4, hidden_channels=32, output_channels=2, ratio=20, min_score=None, freeze_backbone=False,
-                                        backbone_weights_path=args.kp_path).to(dist_util.dev())
+                                        backbone_weights_path=args.kp_path).to(f'cuda:{LOCAL_RANK}')
 
     if args.dataset == 'repair':
         
         data, data_sampler = load_repair_data(
             batch_size=args.batch_size,
-            set_name=args.set_name,
+            set_name=args.set_name or 'train',
             rotation=args.rotation,
             dataset_path = args.dataset_path,
             max_num_points = args.max_num_points,
-            maxcount = 33,
+            maxcount = 48,
             number_larger_than_pieces_and_points_in_puzzle = args.number_larger_than_pieces_and_points_in_puzzle,
             device=f'cuda:{LOCAL_RANK}',
             loader_num_workers=args.loader_num_workers,
@@ -257,14 +261,14 @@ def main():
             use_learnable_kp_selection = args.use_learnable_kp_selection,
         )
         
-        if args.is_validate:
+        if args.is_validate and os.path.isdir(f'{args.dataset_path}/jsons_test'):
             val_data, val_data_sampler = load_repair_data(
                 batch_size=args.batch_size,
                 set_name='val',
                 rotation=args.rotation,
                 dataset_path = args.dataset_path,
                 max_num_points = args.max_num_points,
-                maxcount = 33,
+                maxcount = 48,
                 number_larger_than_pieces_and_points_in_puzzle = args.number_larger_than_pieces_and_points_in_puzzle,
                 device=f'cuda:{LOCAL_RANK}',
                 loader_num_workers=args.loader_num_workers,
@@ -315,7 +319,7 @@ def main():
         lr_anneal_steps=args.lr_anneal_steps,
         device=f'cuda:{LOCAL_RANK}',
         max_num_points = args.max_num_points,
-        mpkdim = 33,   
+        mpkdim = 48,   
         number_larger_than_pieces_and_points_in_puzzle = args.number_larger_than_pieces_and_points_in_puzzle,
         use_geometry_only = args.use_geometry_only,
         use_global_texture_only = args.use_global_texture_only,
@@ -327,6 +331,7 @@ def main():
         use_geometry_global_local_texture = args.use_geometry_global_local_texture,
         use_learnable_kp_selection = args.use_learnable_kp_selection,
         eval_interval = args.eval_interval,
+        use_ddim = args.use_ddim,
         ).run_loop()
     
     # dist_util.cleanup()

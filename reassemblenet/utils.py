@@ -55,16 +55,14 @@ def calculate_rotation_angles_and_rmse(pred_rotation, gt_rotation):
     gt_neg_sin = gt_rotation[..., 1] 
 
     # Calculate rotation angles in radians
-    pred_rotation_angle_rad = torch.atan2(pred_neg_sin, pred_cos)  
-    gt_rotation_angle_rad = torch.atan2(gt_neg_sin, gt_cos) 
-
-    # Convert radians to degrees
-    pred_rotation_angle_deg = torch.rad2deg(pred_rotation_angle_rad) 
-    gt_rotation_angle_deg = torch.rad2deg(gt_rotation_angle_rad) 
+    pred_rotation_angle_rad = torch.atan2(pred_neg_sin, pred_cos)
+    gt_rotation_angle_rad = torch.atan2(gt_neg_sin, gt_cos)
+    delta_rad = pred_rotation_angle_rad - gt_rotation_angle_rad
+    wrapped_deg = torch.rad2deg(torch.atan2(torch.sin(delta_rad), torch.cos(delta_rad)))
 
     # Calculate RMSE
-    squared_diff = (pred_rotation_angle_deg - gt_rotation_angle_deg) ** 2  
-    mean_squared_error = torch.mean(squared_diff, dim=2)  
+    squared_diff = wrapped_deg ** 2
+    mean_squared_error = torch.mean(squared_diff, dim=2)
     rmse = torch.sqrt(mean_squared_error)
 
     return rmse.mean().item()
@@ -464,3 +462,117 @@ def calc_rels(B, N,  K, D, keypoints):
 
     return output
 
+
+def make_rigid_denoised_fn(cond):
+    same_piece = (cond["self_mask"] == 0).float()
+    same_w = same_piece / same_piece.sum(dim=-1, keepdim=True).clamp_min(1.0)
+    inter_mask = (cond["gen_mask"] != 0) | (cond["self_mask"] == 0)
+    has_other = (~inter_mask).any(dim=-1, keepdim=True)
+    is_anchor0 = (cond["room_indices"][..., 1:2] > 0.5) & has_other
+    pad_mask = cond["src_key_padding_mask"].bool().unsqueeze(1)
+
+    def _project(x0):
+        xt = x0.permute(0, 2, 1)
+        pm = torch.matmul(same_w.to(xt.dtype), xt)
+        t_part = pm[..., :2].clamp(-0.65, 0.65)
+        r_part = torch.nn.functional.normalize(pm[..., 2:], dim=-1, eps=1e-4)
+        anchor_rot = r_part.new_tensor([1.0, 0.0]).view(1, 1, 2)
+        r_part = torch.where(is_anchor0, anchor_rot, r_part)
+        out = torch.cat((t_part, r_part), dim=-1).permute(0, 2, 1)
+        return out.masked_fill(pad_mask, 0.0)
+
+    return _project
+
+
+def separate_colliding_pieces(pred, puzzle, top_k=20):
+    pieces, _ = puzzle
+    m_count = len(pieces)
+    if m_count <= 1:
+        return pred
+    tok_lens = [top_k] * m_count
+    parts = pred.T.detach().cpu().split(tok_lens)
+    centers = np.array([part.mean(0)[:2].numpy() for part in parts], dtype=np.float64)
+    rots = [part.mean(0)[2:].numpy() for part in parts]
+    local_polys, areas = [], []
+    for idx, piece in enumerate(pieces):
+        ang = np.arctan2(rots[idx][1], rots[idx][0])
+        c_a, s_a = np.cos(ang), np.sin(ang)
+        rp = piece["poly"].numpy() @ np.array([[c_a, s_a], [-s_a, c_a]])
+        local_polys.append(rp)
+        areas.append(max(Polygon(rp).buffer(0).area, 1e-8))
+
+    init_centers = centers.copy()
+    for _ in range(22):
+        moved = False
+        grad = np.zeros_like(centers)
+        for i in range(m_count):
+            pi = Polygon(local_polys[i] + centers[i]).buffer(0)
+            for j in range(i + 1, m_count):
+                pj = Polygon(local_polys[j] + centers[j]).buffer(0)
+                if not pi.intersects(pj):
+                    continue
+                inter = pi.intersection(pj).area
+                if inter <= 1e-6:
+                    continue
+                moved = True
+                diff = centers[i] - centers[j]
+                dist = np.linalg.norm(diff)
+                if dist < 1e-5:
+                    theta = 2.0 * np.pi * ((i * 7 + j * 13) % 16) / 16.0
+                    direction = np.array([np.cos(theta), np.sin(theta)])
+                else:
+                    direction = diff / dist
+                push = min(0.020, 0.40 * np.sqrt(inter))
+                wi = areas[j] / (areas[i] + areas[j])
+                wj = areas[i] / (areas[i] + areas[j])
+                grad[i] += wi * push * direction
+                grad[j] -= wj * push * direction
+        if not moved:
+            break
+        centers = centers + grad - 0.14 * (centers - init_centers)
+        for i in range(m_count):
+            pts = local_polys[i] + centers[i]
+            lo, hi = pts.min(0), pts.max(0)
+            for d_idx in range(2):
+                if lo[d_idx] < -0.495:
+                    centers[i, d_idx] += (-0.495 - lo[d_idx]) * 0.5
+                if hi[d_idx] > 0.495:
+                    centers[i, d_idx] -= (hi[d_idx] - 0.495) * 0.5
+
+    out = pred.clone()
+    offset = 0
+    for idx, ln in enumerate(tok_lens):
+        out[0, offset:offset + ln] = float(centers[idx, 0])
+        out[1, offset:offset + ln] = float(centers[idx, 1])
+        offset += ln
+    return out
+
+
+def evaluate_puzzle_metrics(valid_pred, puzzle, top_k=20):
+    pieces, size_mm = puzzle
+    m_count = len(pieces)
+    parts = valid_pred.T.cpu().split([top_k] * m_count)
+    predicted = torch.stack([part.mean(0) for part in parts])
+    target = torch.stack([p["pose"] for p in pieces])
+
+    trans_mm = (predicted[:, :2] - target[:, :2]) * size_mm
+    angle = torch.atan2(predicted[:, 3], predicted[:, 2])
+    truth = torch.atan2(target[:, 3], target[:, 2])
+    delta = angle - truth
+    rot_rmse = torch.atan2(delta.sin(), delta.cos()).rad2deg().square().mean().sqrt().item()
+    trans_rmse = trans_mm.square().sum(1).mean().sqrt().item()
+
+    def _rot(xy, th_a):
+        c, s = th_a.cos(), th_a.sin()
+        return xy @ torch.stack((c, s, -s, c)).reshape(2, 2)
+
+    targets = [(_rot(p["poly"], a) + t[:2]).numpy() for p, a, t in zip(pieces, truth, target)]
+    gt_polys = [Polygon(xy).buffer(0) for xy in targets]
+    anchor = max(range(len(gt_polys)), key=lambda i: gt_polys[i].area)
+    ov_area = 0.0
+    for piece, a, t, gt_p in zip(pieces, angle, predicted, gt_polys):
+        xy = _rot(piece["poly"], a) + t[:2] - predicted[anchor, :2]
+        aligned = _rot(xy, -delta[anchor]) + target[anchor, :2]
+        ov_area += gt_p.intersection(Polygon(aligned.numpy()).buffer(0)).area
+    qpos = ov_area / sum(p.area for p in gt_polys)
+    return rot_rmse, trans_rmse, qpos

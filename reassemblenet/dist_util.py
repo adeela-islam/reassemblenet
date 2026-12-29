@@ -7,7 +7,10 @@ import os
 import socket
 
 import blobfile as bf
-from mpi4py import MPI
+try:
+    from mpi4py import MPI
+except ImportError:
+    MPI = None
 import torch as th
 import torch.distributed as dist
 
